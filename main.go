@@ -30,22 +30,24 @@ var RTDS = map[string]string{"BTC": "btcusdt", "ETH": "ethusdt", "SOL": "solusdt
 var ORDER = []string{"BTC", "ETH", "SOL", "BNB", "XRP", "DOGE"}
 
 type State struct {
-	mu         sync.RWMutex
-	BuyUp      map[string]float64
-	BuyDown    map[string]float64
-	CexPrice   map[string]float64
-	CexOpen    map[string]float64
-	Tokens     map[string][2]string // tokenID -> [asset, side]
-	AssetTokens map[string][2]string // asset -> [upToken, dnToken]
-	Window     int64
-	TickCount  int64
-	BookCount  int64
+	mu          sync.RWMutex
+	BuyUp       map[string]float64
+	BuyDown     map[string]float64
+	CexPrice    map[string]float64
+	CexOpen     map[string]float64
+	LastUpdate  map[string]int64 // unix ms of last price update per asset
+	Tokens      map[string][2]string
+	AssetTokens map[string][2]string
+	Window      int64
+	TickCount   int64
+	BookCount   int64
 	WindowCount int64
 }
 
 var st = &State{
 	BuyUp: make(map[string]float64), BuyDown: make(map[string]float64),
 	CexPrice: make(map[string]float64), CexOpen: make(map[string]float64),
+	LastUpdate: make(map[string]int64),
 	Tokens: make(map[string][2]string), AssetTokens: make(map[string][2]string),
 }
 
@@ -220,10 +222,12 @@ func recordWindowEnd() {
 
 func clobLoop() {
 	lastWindow := int64(0)
-	tickTimer := time.NewTicker(5 * time.Second)
-	bookTimer := time.NewTicker(10 * time.Second)
+	tickTimer   := time.NewTicker(5 * time.Second)
+	bookTimer   := time.NewTicker(10 * time.Second)
+	displayTimer := time.NewTicker(500 * time.Millisecond)
 	defer tickTimer.Stop()
 	defer bookTimer.Stop()
+	defer displayTimer.Stop()
 
 	for {
 		ws := winStart()
@@ -258,9 +262,10 @@ func clobLoop() {
 			select {
 			case <-tickTimer.C:
 				recordTick()
-				display()
 			case <-bookTimer.C:
 				go recordBooks()
+			case <-displayTimer.C:
+				display()
 			default:
 			}
 
@@ -288,6 +293,7 @@ func clobLoop() {
 						fmt.Sscanf(p, "%f", &v)
 						if v > 0.01 && v < 0.99 {
 							if s == "up" { st.BuyUp[a] = v } else { st.BuyDown[a] = v }
+							st.LastUpdate[a] = time.Now().UnixMilli()
 						}
 					}
 				case "best_bid_ask":
@@ -296,6 +302,7 @@ func clobLoop() {
 						fmt.Sscanf(p, "%f", &v)
 						if v > 0.01 {
 							if s == "up" { st.BuyUp[a] = v } else { st.BuyDown[a] = v }
+							st.LastUpdate[a] = time.Now().UnixMilli()
 						}
 					}
 				}
@@ -321,20 +328,27 @@ func clobLoop() {
 	}
 }
 
+var displayTick int
+
 func display() {
 	st.mu.RLock()
 	defer st.mu.RUnlock()
 
+	displayTick++
 	ti := tIn()
 	tl := 300 - ti
+
+	// Blinking live dot
+	dot := "\033[31;1m●\033[0m"
+	if displayTick%2 == 0 { dot = "\033[31m○\033[0m" }
 
 	fmt.Print("\033[H\033[2J") // clear screen
 
 	// ── Header ──
 	fmt.Printf("\033[36;1m  ╔══════════════════════════════════════════════════════╗\033[0m\n")
-	fmt.Printf("\033[36;1m  ║         POLYMARKET MARKET RECORDER  🔴 LIVE          ║\033[0m\n")
+	fmt.Printf("\033[36;1m  ║      POLYMARKET MARKET RECORDER  %s LIVE           ║\033[0m\n", dot)
 	fmt.Printf("\033[36;1m  ╚══════════════════════════════════════════════════════╝\033[0m\n")
-	fmt.Printf("  \033[2mRecording BTC · ETH · SOL · BNB · XRP · DOGE  │  %s\033[0m\n\n",
+	fmt.Printf("  \033[2mBTC · ETH · SOL · BNB · XRP · DOGE  │  %s\033[0m\n\n",
 		time.Now().Format("Mon Jan 02  15:04:05"))
 
 	// ── Window progress bar ──
@@ -351,6 +365,7 @@ func display() {
 	fmt.Printf("  \033[36;1m%-6s  %8s  %8s  %8s  %9s  %-6s\033[0m\n", "ASSET", "UP", "DOWN", "SPREAD", "CEX PRICE", "MOVE")
 	fmt.Printf("  \033[2m%s\033[0m\n", strings.Repeat("─", 58))
 
+	nowMs := time.Now().UnixMilli()
 	for _, a := range ORDER {
 		up, dn := st.BuyUp[a], st.BuyDown[a]
 		cex := st.CexPrice[a]
@@ -371,16 +386,24 @@ func display() {
 			if movePct > 0.05 { moveStr = fmt.Sprintf("\033[32m▲%+.2f%%\033[0m", movePct) } else if movePct < -0.05 { moveStr = fmt.Sprintf("\033[31m▼%.2f%%\033[0m", movePct) }
 		}
 
-		winner := "UP"; wCol := "\033[32;1m"
-		if dn > up { winner = "DN"; wCol = "\033[31;1m" }
-		_ = winner
+		// Flash row if updated in last 600ms
+		rowPrefix := "  "
+		lastUpd := st.LastUpdate[a]
+		fresh := lastUpd > 0 && (nowMs-lastUpd) < 600
+		if fresh { rowPrefix = "\033[47;30m  " } // white bg flash
 
-		fmt.Printf("  \033[33;1m%-6s\033[0m  %s%6dc\033[0m  %s%6dc\033[0m  %s%6dc\033[0m  %9s  %s\n",
-			a,
+		wCol := "\033[32;1m"
+		if dn > up { wCol = "\033[31;1m" }
+
+		suffix := ""
+		if fresh { suffix = "\033[0m" }
+
+		fmt.Printf("%s\033[33;1m%-6s\033[0m  %s%6dc\033[0m  %s%6dc\033[0m  %s%6dc\033[0m  %9s  %s%s\n",
+			rowPrefix, a,
 			wCol, int(up*100),
 			"\033[2m", int(dn*100),
 			spreadCol, spread,
-			cexStr, moveStr)
+			cexStr, moveStr, suffix)
 	}
 
 	// ── Stats footer ──
