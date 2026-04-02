@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -230,24 +231,12 @@ func clobLoop() {
 			if lastWindow > 0 {
 				recordWindowEnd()
 			}
-			fmt.Printf("\n[%s] === WINDOW %d === ticks:%d books:%d windows:%d\n",
-				time.Now().Format("15:04:05"), ws, st.TickCount, st.BookCount, st.WindowCount)
-
 			st.mu.Lock()
 			st.Window = ws
 			for a, p := range st.CexPrice { st.CexOpen[a] = p }
 			st.mu.Unlock()
 
 			discover()
-
-			st.mu.RLock()
-			for _, a := range ORDER {
-				up, dn := st.BuyUp[a], st.BuyDown[a]
-				if up > 0 || dn > 0 {
-					fmt.Printf("  %s: Up %.0fc / Down %.0fc\n", a, up*100, dn*100)
-				}
-			}
-			st.mu.RUnlock()
 			lastWindow = ws
 		}
 
@@ -269,6 +258,7 @@ func clobLoop() {
 			select {
 			case <-tickTimer.C:
 				recordTick()
+				display()
 			case <-bookTimer.C:
 				go recordBooks()
 			default:
@@ -327,23 +317,94 @@ func clobLoop() {
 				}
 			}
 			st.mu.Unlock()
-
-			// Display
-			ti := tIn()
-			tl := 300 - ti
-			fmt.Printf("\r  [%s] %ds/%ds | ticks:%d books:%d | ", time.Now().Format("15:04:05"), ti, 300, st.TickCount, st.BookCount)
-			st.mu.RLock()
-			for _, a := range ORDER {
-				up, dn := st.BuyUp[a], st.BuyDown[a]
-				if up > 0 {
-					fmt.Printf("%s:%d/%d ", a, int(up*100), int(dn*100))
-				}
-			}
-			st.mu.RUnlock()
-			if tl <= 30 { fmt.Print(" [SNIPE ZONE]") }
-			fmt.Print("   ")
 		}
 	}
+}
+
+func display() {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+
+	ti := tIn()
+	tl := 300 - ti
+
+	fmt.Print("\033[H\033[2J") // clear screen
+
+	// ── Header ──
+	fmt.Printf("\033[36;1m  ╔══════════════════════════════════════════════════════╗\033[0m\n")
+	fmt.Printf("\033[36;1m  ║         POLYMARKET MARKET RECORDER  🔴 LIVE          ║\033[0m\n")
+	fmt.Printf("\033[36;1m  ╚══════════════════════════════════════════════════════╝\033[0m\n")
+	fmt.Printf("  \033[2mRecording BTC · ETH · SOL · BNB · XRP · DOGE  │  %s\033[0m\n\n",
+		time.Now().Format("Mon Jan 02  15:04:05"))
+
+	// ── Window progress bar ──
+	pct := float64(ti) / 300.0
+	bLen := 44
+	filled := int(pct * float64(bLen))
+	bar := strings.Repeat("█", filled) + strings.Repeat("░", bLen-filled)
+	phase := "\033[32mOPEN\033[0m"
+	if tl <= 30 { phase = "\033[33;1m⚡ SNIPE ZONE\033[0m" }
+	if tl <= 10 { phase = "\033[31;1m🔥 CLOSING\033[0m" }
+	fmt.Printf("  Window  \033[33m[%s]\033[0m  %3ds in  %3ds left  %s\n\n", bar, ti, tl, phase)
+
+	// ── Market table ──
+	fmt.Printf("  \033[36;1m%-6s  %8s  %8s  %8s  %9s  %-6s\033[0m\n", "ASSET", "UP", "DOWN", "SPREAD", "CEX PRICE", "MOVE")
+	fmt.Printf("  \033[2m%s\033[0m\n", strings.Repeat("─", 58))
+
+	for _, a := range ORDER {
+		up, dn := st.BuyUp[a], st.BuyDown[a]
+		cex := st.CexPrice[a]
+		open := st.CexOpen[a]
+		if up == 0 && dn == 0 {
+			fmt.Printf("  \033[2m%-6s  %8s  %8s  %8s  %9s\033[0m\n", a, "---", "---", "---", "---")
+			continue
+		}
+		spread := int(math.Abs(up-dn) * 100)
+		spreadCol := "\033[33m"
+		if spread >= 20 { spreadCol = "\033[32;1m" } else if spread < 10 { spreadCol = "\033[31m" }
+
+		cexStr := "---"
+		moveStr := "\033[2m  flat\033[0m"
+		if cex > 100 { cexStr = fmt.Sprintf("$%.2f", cex) } else if cex > 0 { cexStr = fmt.Sprintf("$%.5f", cex) }
+		if cex > 0 && open > 0 {
+			movePct := (cex - open) / open * 100
+			if movePct > 0.05 { moveStr = fmt.Sprintf("\033[32m▲%+.2f%%\033[0m", movePct) } else if movePct < -0.05 { moveStr = fmt.Sprintf("\033[31m▼%.2f%%\033[0m", movePct) }
+		}
+
+		winner := "UP"; wCol := "\033[32;1m"
+		if dn > up { winner = "DN"; wCol = "\033[31;1m" }
+		_ = winner
+
+		fmt.Printf("  \033[33;1m%-6s\033[0m  %s%6dc\033[0m  %s%6dc\033[0m  %s%6dc\033[0m  %9s  %s\n",
+			a,
+			wCol, int(up*100),
+			"\033[2m", int(dn*100),
+			spreadCol, spread,
+			cexStr, moveStr)
+	}
+
+	// ── Stats footer ──
+	fmt.Printf("\n  \033[2m%s\033[0m\n", strings.Repeat("─", 58))
+	
+	// Data size
+	tickSize, bookSize, winSize := fileSizeKB(TICK_FILE), fileSizeKB(BOOK_FILE), fileSizeKB(WINDOW_FILE)
+	fmt.Printf("  \033[36mStats:\033[0m  %d ticks  │  %d books  │  %d windows\n",
+		st.TickCount, st.BookCount, st.WindowCount)
+	fmt.Printf("  \033[36mData: \033[0m  ticks: %s  │  books: %s  │  windows: %s\n",
+		formatSize(tickSize), formatSize(bookSize), formatSize(winSize))
+	fmt.Printf("\n  \033[2mCtrl+C to stop\033[0m\n")
+}
+
+func fileSizeKB(path string) int64 {
+	info, err := os.Stat(path)
+	if err != nil { return 0 }
+	return info.Size()
+}
+
+func formatSize(bytes int64) string {
+	if bytes < 1024 { return fmt.Sprintf("%dB", bytes) }
+	if bytes < 1024*1024 { return fmt.Sprintf("%.1fKB", float64(bytes)/1024) }
+	return fmt.Sprintf("%.1fMB", float64(bytes)/1024/1024)
 }
 
 // ── Binance feed ───────────────────────────────────────────────────────────
@@ -383,10 +444,7 @@ func binanceFeed(sym, asset string) {
 func main() {
 	os.MkdirAll("data", 0755)
 
-	fmt.Println("=== MARKET RECORDER ===")
-	fmt.Println("Recording: BTC ETH SOL BNB XRP DOGE")
-	fmt.Println("Ticks: every 5s | Books: every 10s")
-	fmt.Printf("Data dir: %s\n\n", "data/")
+	fmt.Print("\033[2J\033[H\033[?25l") // clear screen, hide cursor
 
 	// Start Binance feeds
 	for a, s := range RTDS {
@@ -408,6 +466,7 @@ func main() {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
-	fmt.Printf("\n\nShutting down. Recorded %d ticks, %d books, %d windows\n",
+	fmt.Print("\033[?25h") // restore cursor
+	fmt.Printf("\n\033[36;1m  Shutting down.\033[0m  Recorded \033[1m%d\033[0m ticks · \033[1m%d\033[0m books · \033[1m%d\033[0m windows\n",
 		st.TickCount, st.BookCount, st.WindowCount)
 }
