@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"golang.org/x/sys/windows"
 )
 
 const (
@@ -465,12 +464,7 @@ func binanceFeed(sym, asset string) {
 func main() {
 	os.MkdirAll("data", 0755)
 
-	// Enable ANSI escape codes on Windows
-	stdout := windows.Handle(os.Stdout.Fd())
-	var mode uint32
-	windows.GetConsoleMode(stdout, &mode)
-	windows.SetConsoleMode(stdout, mode|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING)
-
+	enableANSI() // platform-specific ANSI setup
 	fmt.Print("\033[2J\033[H\033[?25l") // clear screen, hide cursor
 
 	// Start Binance feeds
